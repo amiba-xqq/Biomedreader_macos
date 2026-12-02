@@ -226,10 +226,11 @@ def read_article(database,article,web_fetch=None,prefer_pdf=True,progress=lambda
         coverage='仅标题与摘要；'+ '；'.join(errors)[:600],fulltext=False)
 
 class ArticleWebReader:
-    '''Open linked articles and wait for the user to request a read.'''
+    '''Open linked articles for manual or scheduled reading.'''
     def __new__(cls, data_directory, parent):
         from PySide6.QtCore import QObject, Signal, QElapsedTimer, QTimer, QUrl, Qt
         from PySide6.QtWidgets import QDialog, QVBoxLayout, QLabel, QPushButton, QHBoxLayout
+        from browser_auto_read import AUTO_READ_SECONDS, BrowserAutoRead
 
         class Reader(QObject):
             requested = Signal(object)
@@ -243,10 +244,12 @@ class ArticleWebReader:
                 self.capturing = False
                 self.navigation = 0
                 self.loading = False
+                self.page_loaded = False
                 self.read_elapsed = QElapsedTimer()
                 self.read_retry = QTimer(self)
                 self.read_retry.setSingleShot(True)
                 self.read_retry.timeout.connect(self.attempt_read)
+                self.auto_read = BrowserAutoRead(self, self.can_auto_read, self.capture)
                 self.requested.connect(self.enqueue)
                 self.expired.connect(self.expire)
 
@@ -296,9 +299,11 @@ class ArticleWebReader:
                     if self.dialog is None:
                         self.create_window()
                     self.loading = True
-                    self.read_note.setText('请在网页中手动完成验证或登录。看到目标文章后，点击“读取当前文章”。')
+                    self.page_loaded = False
+                    self.read_note.setText(f'窗口打开 {AUTO_READ_SECONDS} 秒后自动读取，也可提前点击「读取当前文章」。如网站要求验证或登录，请手动完成。')
                     self.view.load(QUrl(self.active['url']))
                     self.dialog.showNormal()
+                    self.auto_read.window_opened()
                 except Exception as error:
                     self.finish(error=f'无法打开本机文章浏览器：{error}')
 
@@ -341,19 +346,28 @@ class ArticleWebReader:
 
             def navigation_started(self):
                 self.loading = True
+                self.page_loaded = False
                 self.navigation += 1
                 if self.active:
                     pdf = self.active.pop('pdf_result', None)
                     if pdf:
                         pdf['temporary'].cleanup()
 
-            def navigation_finished(self, _ok):
+            def navigation_finished(self, ok):
                 self.loading = False
+                self.page_loaded = ok
+                self.auto_read.page_ready()
+
+            def can_auto_read(self):
+                return bool(self.active and not self.active['event'].is_set()
+                            and (self.page_loaded or self.active.get('pdf_result'))
+                            and self.read_button.isEnabled())
 
             def capture(self):
                 request = self.active
                 if not request or request['event'].is_set() or self.read_elapsed.isValid():
                     return
+                self.auto_read.stop()
                 self.read_elapsed.start()
                 self.read_button.setEnabled(False)
                 self.read_note.setText('正在读取，等待目标文章正文或网站 PDF 加载……')
@@ -434,7 +448,7 @@ class ArticleWebReader:
                         self.finish(dict(html=html, url=url))
                         return
                     target = urljoin(url, candidate['url'])
-                    # Capture the chosen article's rendered image after the user clicks Read.
+                    # Capture the chosen article's rendered image during reading.
                     javascript = '''(()=>{const target=%s;const im=Array.from(document.images).find(i=>i.src===target||i.currentSrc===target);if(!im||!im.complete||im.naturalWidth<120||im.naturalWidth*im.naturalHeight>24000000)return '';try{const canvas=document.createElement('canvas');const scale=Math.min(1,1600/im.naturalWidth,1200/im.naturalHeight);canvas.width=im.naturalWidth*scale;canvas.height=im.naturalHeight*scale;canvas.getContext('2d').drawImage(im,0,0,canvas.width,canvas.height);return canvas.toDataURL('image/png').split(',')[1]}catch(e){return ''}})()'''
                     import json
 
@@ -496,6 +510,7 @@ class ArticleWebReader:
                             self.attempt_read()
                         else:
                             self.read_note.setText('网站的正文 PDF 已准备好。点击“读取当前文章”后开始读取。')
+                            self.auto_read.page_ready()
                     else:
                         temporary.cleanup()
                         if current:
@@ -508,6 +523,7 @@ class ArticleWebReader:
 
             def finish(self, result=None, error=None):
                 request, self.active = self.active, None
+                self.auto_read.stop()
                 self.capturing = False
                 self.stop_read()
                 if request:

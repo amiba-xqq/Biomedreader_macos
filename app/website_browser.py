@@ -1,10 +1,11 @@
-"""Read a preprint search page only after the user clicks Read."""
+"""Read validated preprint search pages in the embedded browser."""
 import threading
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal
+from browser_auto_read import AUTO_READ_SECONDS, BrowserAutoRead
 
 NAVIGATION_GAP_SECONDS = 12
 READ_TIMEOUT_SECONDS = 900
@@ -22,11 +23,13 @@ class WebsiteBrowser(QObject):
         self.active = None
         self.stopped = False
         self.page_ready = False
+        self.load_ok = False
         self.navigation = 0
         self.last_navigation = None
         self.navigation_timer = QTimer(self)
         self.navigation_timer.setSingleShot(True)
         self.navigation_timer.timeout.connect(self.navigate)
+        self.auto_read = BrowserAutoRead(self, self.can_auto_read, self.read_current_page)
         self.requested.connect(self.begin)
         self.expired.connect(self.expire)
 
@@ -72,6 +75,7 @@ class WebsiteBrowser(QObject):
             self.expire(self.active)
         self.active = request
         self.page_ready = False
+        self.load_ok = False
         try:
             if self.dialog is None:
                 self.create_window()
@@ -80,6 +84,7 @@ class WebsiteBrowser(QObject):
             self.reload_button.setEnabled(False)
             self.address.setText(request['url'])
             self.dialog.showNormal()
+            self.auto_read.window_opened()
             delay = self.navigation_delay()
             if delay > 0:
                 self.navigation_timer.start(int(delay * 1000) + 1)
@@ -99,7 +104,7 @@ class WebsiteBrowser(QObject):
         self.dialog.setWindowTitle('预印本官网搜索 · bioRxiv / medRxiv')
         self.dialog.resize(1100, 800)
         layout = QVBoxLayout(self.dialog)
-        note = QLabel('如网站要求验证，请手动完成。搜索结果显示后，点击“读取当前页”。有多页时，每页都需点击读取。')
+        note = QLabel(f'窗口打开 {AUTO_READ_SECONDS} 秒后自动读取，也可提前点击「读取当前页」。如网站要求验证，请手动完成。')
         note.setWordWrap(True)
         layout.addWidget(note)
         self.status = QLabel()
@@ -137,13 +142,25 @@ class WebsiteBrowser(QObject):
         if not request or request['event'].is_set() or self.navigation_timer.isActive():
             return
         self.page_ready = True
+        self.load_ok = ok
         self.read_button.setEnabled(not request.get('reading'))
         self.reload_button.setEnabled(not request.get('blocked'))
-        self.status.setText('请确认页面显示搜索结果后点击读取。' if ok else
-                            '页面未能正常加载。请在窗口中检查网站提示。')
+        if ok:
+            self.status.setText('页面已加载，可等待自动读取或点击「读取当前页」。' if self.auto_read.pending
+                                else '请确认页面显示搜索结果后点击读取。')
+        else:
+            self.status.setText('页面未能正常加载。请在窗口中检查网站提示。')
+        if ok:
+            self.auto_read.page_ready()
+
+    def can_auto_read(self):
+        return bool(self.active and not self.active['event'].is_set()
+                    and not self.active.get('blocked') and self.load_ok
+                    and self.read_button.isEnabled())
 
     def loading(self):
         self.page_ready = False
+        self.load_ok = False
         self.navigation += 1
         self.read_button.setEnabled(False)
         self.reload_button.setEnabled(False)
@@ -169,6 +186,7 @@ class WebsiteBrowser(QObject):
         request = self.active
         if not request or request['event'].is_set() or request.get('reading') or not self.page_ready:
             return
+        self.auto_read.stop()
         if request['cancelled']():
             self.finish(error=CANCELLED)
             return
@@ -189,7 +207,7 @@ class WebsiteBrowser(QObject):
         self.view.page().toHtml(receive)
 
     def accept_page(self, request, url, html):
-        from biorxiv_website import challenge_page, parse_page, rate_limit_page, safe_page, validate_search_context
+        from biorxiv_website import PaginationGap, challenge_page, rate_limit_page, read_search_page, safe_page
 
         if rate_limit_page(html):
             request['blocked'] = True
@@ -210,8 +228,11 @@ class WebsiteBrowser(QObject):
             self.status.setText('当前页面不是待读取的结果页。请返回搜索页后再点击读取。')
             return
         try:
-            parse_page(html, url)
-            validate_search_context(html, url)
+            read_search_page(html, url)
+        except PaginationGap:
+            # The search worker has the preceding count and can recover the gap.
+            self.finish(html)
+            return
         except ValueError as error:
             self.status.setText(str(error))
             return
@@ -229,6 +250,7 @@ class WebsiteBrowser(QObject):
 
     def finish(self, html=None, error=None):
         self.navigation_timer.stop()
+        self.auto_read.stop()
         request, self.active = self.active, None
         self.page_ready = False
         if request and not request['event'].is_set():

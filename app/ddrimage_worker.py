@@ -147,7 +147,8 @@ def write_manifest(staged, identity, tracked):
 
 def run_script(script: str, parameters: dict, destination: Path, review=None, preview=None, *, inplace=False) -> None:
     path = PAYLOAD / script
-    before, sep, after = path.read_text(encoding="utf-8").partition("# %% [cell 2]")
+    marker = "# %% [cell 1]" if script in {"nucleus_foci.py", "nuclear_intensity.py"} else "# %% [cell 2]"
+    before, sep, after = path.read_text(encoding="utf-8").partition(marker)
     if not sep:
         raise ValueError(f"脚本缺少参数单元：{script}")
     input_key, workflow = WORKFLOWS[script]

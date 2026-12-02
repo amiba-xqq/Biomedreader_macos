@@ -353,8 +353,9 @@ class LiteratureClient:
                                 website_date_filtered=True,preprint_version=raw.get('version') or '',
                                 preprint_server=server,source_name='medRxiv' if server=='medrxiv' else 'bioRxiv',
                                 journal_title='medRxiv' if server=='medrxiv' else 'bioRxiv',
-                                website_rank=raw.get('website_rank',0),landing_page_url='https://doi.org/'+article['doi'])
-                            if website_order=='relevance':relevance=10/(1+raw.get('website_rank',0))
+                                website_rank=raw.get('website_rank'),landing_page_url='https://doi.org/'+article['doi'])
+                            if website_order=='relevance' and article['website_rank'] is not None:
+                                relevance=10/(1+article['website_rank'])
                             batch.append((article,relevance))
                         candidate_callback(batch)
                     records=search_website(self.session,query_expression,year_from,year_to,biorxiv_years,
@@ -363,6 +364,7 @@ class LiteratureClient:
                                            servers=preprint_servers,ordering=website_order,
                                            cache_path=Path(self.biorxiv_cache_path).with_name('website_progress.sqlite3') if self.biorxiv_cache_path else None,
                                            cancelled=cancelled,progress_jobs=self.completed_website_jobs,
+                                           relevance=lambda row:self.local_relevance(row['title'],row.get('abstract') or '',query_expression),
                                            **({'rows_callback':publish_rows} if candidate_callback else {}))
                 else:
                     raise ValueError('预印本仅支持官网关键词搜索。')
@@ -373,8 +375,9 @@ class LiteratureClient:
                                        preprint_version=raw.get('version') or '',landing_page_url='https://doi.org/'+article['doi'])
                         server=raw.get('preprint_server','biorxiv')
                         article.update(preprint_server=server,source_name='medRxiv' if server=='medrxiv' else 'bioRxiv',
-                                       journal_title='medRxiv' if server=='medrxiv' else 'bioRxiv',website_rank=raw.get('website_rank',0))
-                        if website_order=='relevance':relevance=10/(1+raw.get('website_rank',0))
+                                       journal_title='medRxiv' if server=='medrxiv' else 'bioRxiv',website_rank=raw.get('website_rank'))
+                        if website_order=='relevance' and article['website_rank'] is not None:
+                            relevance=10/(1+article['website_rank'])
                     merge_candidate(article, relevance)
                 report.source_counts["bioRxiv"] = len(records)
             except (requests.RequestException, ValueError) as error:

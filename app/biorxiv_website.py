@@ -5,13 +5,25 @@ repeated pages and access challenges are errors, never successful empty searches
 """
 import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
-from urllib.parse import quote, urljoin, urlsplit, unquote, unquote_plus
+from urllib.parse import parse_qs, quote, urljoin, urlsplit, unquote, unquote_plus
 from biorxiv import rolling_start,keyword_predicate
 
 BASE = 'https://www.biorxiv.org'
+RESULTS_PER_PAGE = 50
 DOI = re.compile(r'10\.\d{4,9}/[A-Za-z0-9.]+')
+
+
+class PaginationGap(ValueError):
+    """A page is missing despite the result count or a preceding next link."""
+
+
+def page_number(url):
+    values = parse_qs(urlsplit(url).query, keep_blank_values=True).get('page', ['0'])
+    if len(values) != 1 or not re.fullmatch(r'[0-9]{1,8}', values[0]):
+        raise PaginationGap('官网分页编号无效，无法确认检索完整。')
+    return int(values[0])
 
 
 class Node:
@@ -74,7 +86,7 @@ def search_url(expression,start,end,scope='fulltext',servers='biorxiv',ordering=
     elif scope=='fulltext_title_abstract':terms='text_abstract_title:'+expression.replace(' ','+')
     server_clause=f'jcode:{servers} '
     sort='relevance-rank' if ordering=='relevance' else 'publication-date'
-    query=f'{terms} {server_clause}limit_from:{start} limit_to:{end} numresults:75 sort:{sort} direction:descending format_result:standard'
+    query=f'{terms} {server_clause}limit_from:{start} limit_to:{end} numresults:{RESULTS_PER_PAGE} sort:{sort} direction:descending format_result:standard'
     base='https://www.medrxiv.org' if servers=='medrxiv' else BASE
     return base+'/search/'+quote(query,safe='')
 
@@ -215,8 +227,10 @@ def parse_page(text,url):
             match=re.search(r'\bof\s+([\d,]+)\b',compact(node.text()),re.I)
             if match:
                 total=int(match.group(1).replace(',',''));break
-    no_results=any(n.has_class('view-empty','search-no-results') for n in nodes) or bool(re.search(r'\b(?:no results found|no results were found|your search yielded no results|0 results)\b',plain,re.I))
-    recognized=bool(entries) or total==0 or no_results
+    no_results=any(n.has_class('view-empty','search-no-results') or (
+        (n.tag in ('h1','h2','h3') or n.has_class('highwire-search-summary','search-results-count','highwire-search-summary-count'))
+        and compact(n.text()).casefold() == 'no results') for n in nodes) or bool(re.search(r'\b(?:no results found|no results were found|your search yielded no results|0 results)\b',plain,re.I))
+    recognized=bool(entries) or total is not None or no_results
     if no_results and not entries and total is None:
         total=0
     if not recognized:
@@ -236,11 +250,28 @@ def parse_page(text,url):
             next_links.append(candidate)
     next_url=next_links[0] if next_links else None
     if total and not rows:
+        if page_number(url) > 0:
+            raise PaginationGap('官网分页列出结果数，但当前页没有文章。')
         raise ValueError('官网报告存在结果，但文章条目未成功读取。')
     return rows,next_url,total
 
 
-def search_website(session,expression,year_from,year_to,recent_years,notify,requested=None,fetch=None,start_date=None,limit=0,scope='fulltext',servers='biorxiv',ordering='newest',cache_path=None,cancelled=None,progress_jobs=None,rows_callback=None):
+def read_search_page(text, url, expression=None):
+    rows, next_url, total = parse_page(text, url)
+    if not rows and page_number(url) > 0:
+        raise PaginationGap('官网后续页返回空结果，未将本页计入检索。')
+    validate_search_context(text, url, expression)
+    return rows, next_url, total
+
+
+def collect_latest(collected, rows):
+    for row in rows:
+        old = collected.get(row['doi'])
+        if old is None or int(row['version'] or 0) > int(old['version'] or 0):
+            collected[row['doi']] = row
+
+
+def search_website(session,expression,year_from,year_to,recent_years,notify,requested=None,fetch=None,start_date=None,limit=0,scope='fulltext',servers='biorxiv',ordering='newest',cache_path=None,cancelled=None,progress_jobs=None,rows_callback=None,relevance=None):
     """Read matching pages within exact date bounds; zero limit reads the entire window."""
     if servers=='both':
         # The site silently defaults to bioRxiv when jcode is omitted, and comma
@@ -253,11 +284,13 @@ def search_website(session,expression,year_from,year_to,recent_years,notify,requ
                     if cancelled and cancelled():raise InterruptedError('检索已取消，保留上次缓存。')
                     time.sleep(.2)
             notify('联合官网检索：'+('bioRxiv' if server=='biorxiv' else 'medRxiv'))
-            for row in search_website(session,expression,year_from,year_to,recent_years,notify,requested,fetch,start_date,limit,scope,server,ordering,cache_path,cancelled,progress_jobs,rows_callback):
-                combined[row['doi']]=row
+            records = search_website(session,expression,year_from,year_to,recent_years,notify,requested,fetch,start_date,limit,scope,server,ordering,cache_path,cancelled,progress_jobs,rows_callback,relevance)
+            collect_latest(combined, records)
         rows=list(combined.values())
-        if ordering=='relevance':rows.sort(key=lambda row:(int(row.get('website_rank',0)),-date.fromisoformat(row['date']).toordinal() if row.get('date') else 0))
-        else:rows.sort(key=lambda row:(row.get('date') or '',-int(row.get('website_rank',0))),reverse=True)
+        if ordering == 'relevance' and any(row['website_rank'] is None for row in rows):
+            return rank_intervals(rows, ordering, relevance)
+        if ordering=='relevance':rows.sort(key=lambda row:(row['website_rank'],-date.fromisoformat(row['date']).toordinal() if row.get('date') else 0))
+        else:rows.sort(key=lambda row:(row.get('date') or '',-row['website_rank']),reverse=True)
         # Each server has its own full candidate budget; N+N may yield up to 2N.
         for rank,row in enumerate(rows):row['website_rank']=rank
         return rows
@@ -267,48 +300,114 @@ def search_website(session,expression,year_from,year_to,recent_years,notify,requ
     end=min(today,date(year_to or today.year,12,31))
     if start>end:
         return []
-    url=search_url(expression,start,end,scope,servers,ordering)
+    network_pages = 0
+
+    def check_cancelled():
+        if cancelled and cancelled():
+            raise InterruptedError('检索已取消，保留上次缓存。')
+
+    def read_url(url):
+        nonlocal network_pages
+        if network_pages:
+            delay = 20 if network_pages % 5 == 0 else 12
+            notify(f'已保存读取进度，等待 {delay} 秒后继续官网检索，降低请求频率……')
+            for _ in range(delay * 5):
+                check_cancelled()
+                time.sleep(.2)
+        check_cancelled()
+        if requested:
+            requested()
+        if fetch:
+            text = fetch(url)
+        else:
+            response = session.get(url, timeout=(10,45))
+            if response.status_code in (401,403,429):
+                raise ValueError(f'官网拒绝访问或限流（HTTP {response.status_code}），已读取进度及旧缓存保留；请稍后再刷新。')
+            response.raise_for_status()
+            text = response.text
+        network_pages += 1
+        return text
+
+    def read_interval(first, last, maximum, publish=None):
+        url = search_url(expression, first, last, scope, servers, ordering)
+        return read_pages(url, expression, first, last, servers, maximum, notify, read_url,
+                          check_cancelled, cache_path, progress_jobs, publish)
+
+    try:
+        return read_interval(start, end, limit, rows_callback)
+    except PaginationGap as error:
+        if start == end:
+            raise PaginationGap(f'官网 {start} 的检索结果有缺页，旧缓存保留。') from error
+        notify('官网分页有缺页，按不重叠日期区间分别检索。按相关性排序时，分段结果使用标题匹配度合并。')
+        collected = {}
+
+        def split_interval(first, last):
+            middle = first + (last - first) // 2
+            return [(first, middle), (middle + timedelta(days=1), last)]
+
+        pending = split_interval(start, end)
+        while pending:
+            check_cancelled()
+            first, last = pending.pop()
+            try:
+                rows = read_interval(first, last, 0)
+            except PaginationGap as error:
+                if first == last:
+                    raise PaginationGap(f'官网 {first} 的检索结果仍有缺页，旧缓存保留。') from error
+                pending.extend(split_interval(first, last))
+            else:
+                collect_latest(collected, rows)
+        records = rank_intervals(list(collected.values()), ordering, relevance)
+        if limit:
+            records = records[:limit]
+    if rows_callback:
+        rows_callback(records)
+    return records
+
+
+def rank_intervals(rows, ordering, relevance):
+    if ordering == 'relevance':
+        rows.sort(key=lambda row: (relevance(row) if relevance else 0, row['date'] or ''), reverse=True)
+        for row in rows:
+            row['website_rank'] = None
+    else:
+        rows.sort(key=lambda row: row['date'] or '', reverse=True)
+        for rank, row in enumerate(rows):
+            row['website_rank'] = rank
+    return rows
+
+
+def read_pages(url, expression, start, end, servers, limit, notify, read_url,
+               check_cancelled, cache_path, progress_jobs, rows_callback):
     from website_progress import WebsiteProgress
     progress=WebsiteProgress(cache_path,url) if cache_path else None
     visited,fingerprints,collected=set(),set(),{}
-    expected=None;seen_entries=0;network_pages=0
+    expected=None;seen_entries=0
     while url:
-        if cancelled and cancelled():raise InterruptedError('检索已取消，保留上次缓存。')
+        check_cancelled()
         notify(f'bioRxiv 官网：关键词“{expression}” · 第 {len(visited)+1} 页，已收集 {len(collected)} 篇；日期 {start} 至 {end}。')
         if url in visited:
-            raise ValueError('bioRxiv 官网分页发生循环，未完成全部结果读取。')
+            raise PaginationGap('bioRxiv 官网分页发生循环，未完成全部结果读取。')
         visited.add(url)
         text=progress.read(url) if progress and len(visited)>1 else None
         if text is not None:
             try:
-                parse_page(text,url);validate_search_context(text,url,expression)
+                read_search_page(text,url,expression)
             except ValueError:
                 progress.discard();text=None
         if text is not None:
             notify(f'复用已读取的官网第 {len(visited)} 页；继续上次未完成的检索。')
         else:
-            # Serial requests with a pause also between the two preprint hosts.
-            # Short slices keep cancellation responsive during longer pauses.
-            if network_pages:
-                delay=20 if network_pages%5==0 else 12
-                notify(f'已保存读取进度，等待 {delay} 秒后继续官网下一页，降低请求频率……')
-                for _ in range(delay*5):
-                    if cancelled and cancelled():raise InterruptedError('检索已取消，保留上次缓存。')
-                    time.sleep(.2)
-            if requested:requested()
-            if fetch:
-                text=fetch(url)
-            else:
-                response=session.get(url,timeout=(10,45))
-                if response.status_code in (401,403,429):
-                    raise ValueError(f'官网拒绝访问或限流（HTTP {response.status_code}），已读取进度及旧缓存保留；请稍后再刷新。')
-                response.raise_for_status();text=response.text
-            network_pages+=1
-        rows,next_url,total=parse_page(text,url)
-        validate_search_context(text,url,expression)
+            text=read_url(url)
+        rows,next_url,total=read_search_page(text,url,expression)
         if progress and len(visited)==1:progress.check_head(rows,next_url,total)
-        if next_url and unquote(urlsplit(next_url).path).rstrip('/')!=unquote(urlsplit(url).path).rstrip('/'):
-            raise ValueError('官网分页改变了检索条件，已停止，旧缓存保留。')
+        if next_url:
+            current, following = urlsplit(url), urlsplit(next_url)
+            if (current.hostname != following.hostname or
+                    unquote(following.path).rstrip('/') != unquote(current.path).rstrip('/')):
+                raise ValueError('官网分页改变了检索条件，已停止，旧缓存保留。')
+            if page_number(next_url) != page_number(url) + 1:
+                raise PaginationGap('官网分页未连续返回，无法确认检索完整。')
         if total is not None:
             if expected is not None and expected!=total:
                 if progress:progress.discard()
@@ -316,16 +415,22 @@ def search_website(session,expression,year_from,year_to,recent_years,notify,requ
             expected=total
         fingerprint=tuple(row['doi'] for row in rows)
         if rows and fingerprint in fingerprints:
-            raise ValueError('官网重复返回同一页，已停止，避免将不完整结果当作成功。')
+            raise PaginationGap('官网重复返回同一页，无法确认检索完整。')
         fingerprints.add(fingerprint)
         seen_entries+=len(rows)
         for row_index,row in enumerate(rows):
             if servers!='both' and row['preprint_server']!=servers:
                 raise ValueError('官网返回了未选择的预印本来源，旧缓存保留。')
             row['website_rank']=seen_entries-len(rows)+row_index
-            old=collected.get(row['doi'])
-            if old is None or int(row['version'] or 0)>int(old['version'] or 0):
-                collected[row['doi']]=row
+        collect_latest(collected, rows)
+        limit_reached = limit and len(collected) >= limit
+        if expected is not None and seen_entries>expected:
+            raise ValueError('官网结果数与已读取条目不一致，请重试。旧缓存保留。')
+        if not next_url and not limit_reached:
+            if expected is None:
+                raise ValueError('官网未提供可识别的总结果数，无法确认已读取全部结果。旧缓存保留。')
+            if seen_entries < expected:
+                raise PaginationGap(f'官网列出 {expected} 条，但仅读取 {seen_entries} 条且缺少下一页。')
         if progress:progress.save(url,text)
         if rows_callback:
             # Only publish rows after query, host, pagination and duplicate checks.
@@ -334,17 +439,11 @@ def search_website(session,expression,year_from,year_to,recent_years,notify,requ
             # replace a newer version with an older row during a partial run.
             keys=dict.fromkeys(row['doi'] for row in rows if row['doi'] in allowed)
             rows_callback([collected[key] for key in keys])
-        if limit and len(collected)>=limit:
+        if limit_reached:
             if progress:
                 if progress_jobs is not None:progress_jobs.append(progress)
                 else:progress.discard()
             return list(collected.values())[:limit]
-        if not next_url and expected is not None and seen_entries<expected:
-            raise ValueError(f'官网列出 {expected} 条，但仅读取 {seen_entries} 条且缺少下一页，旧缓存保留。')
-        if not next_url and expected is None:
-            raise ValueError('官网未提供可识别的总结果数，无法确认已读取全部结果。旧缓存保留。')
-        if expected is not None and seen_entries>expected:
-            raise ValueError('官网结果数与已读取条目不一致，请重试。旧缓存保留。')
         url=next_url
     if progress:
         if progress_jobs is not None:progress_jobs.append(progress)

@@ -1,7 +1,7 @@
-# 刊禾 · Biomed Reader 2.3.0
+## 刊禾 · Biomed Reader 2.3.1 for macOS
 
-- 五款内置皮肤：经典、江山青、深海蓝、香槟金、枫叶红。AI DIY 可选文字模型和生图模型，支持拖入参考图片，并以 ZIP 导入、导出和分享皮肤包。生图使用个人 API 直连或 Codex 本机连接。
-- 常用导航、卡片和按钮增加功能图标，收藏文章工具集中在一行。
-- AI 作图的 WB／gel、IF、qPCR 和 Excel／CSV 项目均可重命名。WB／gel 和 IF 选区窗口按当前屏幕定位，方便直接确认。
+- DDRimage 按输入 TIFF 的实际通道编号和颜色显示设置，DAPI 默认拉伸范围为 0–255。Foci 将通道调整应用于统计和标注图，并更正 DNA Fiber 红、绿阈值提示。
+- 预印本结果固定每页 50 篇，遇到缺页时按日期区间补查。内置浏览器窗口弹出 15 秒后自动读取。
+- 「清理无用缓存」同时清理内置浏览器的网页和渲染缓存，保留网站登录状态。
 
-提供 macOS 12 及以上的 Apple Silicon 和 Intel DMG，包含原生 Word 模板插件和对应架构的 Codex 组件。
+按芯片选择 Apple Silicon 或 Intel DMG，适用于 macOS 12 及以上。安装包保留原生 Word 插件和架构匹配的 Codex 本机组件。

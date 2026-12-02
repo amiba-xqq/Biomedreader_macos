@@ -6,7 +6,8 @@ input_dir = Path(r"/mnt/NC/image_python_202609/test_tif2")
 foci_mode = "all"  # "test"：第一个子文件夹的第一张合并图；"all"：全部分析
 # 面积单位均为像素面积 px²，范围包含上下限。
 nucleus_area_px = (500, 20000)
-dapi_adjust_windows = "full" # window="full"：当前页 min..max 拉伸到 0..255；None：不拉伸；也可填 (low, high)。
+dapi_adjust_windows = (0, 255)
+channel_settings = None
 dapi_adjust_contrast = 1.0
 dapi_adjust_brightness = 0.0
 
@@ -60,6 +61,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import tifffile
+from ddrimage_channels import channel_layout, colorize_adjusted, image_parameters
 from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage as ndi
 from skimage.filters import threshold_otsu
@@ -302,15 +304,10 @@ for folder in (folders[:1] if foci_mode == 'test' else folders):
             pages = len(tif.pages)
         if 'exported_channel' in meta:  # 跳过单通道图，仅以 merge 图建立分析任务。
             continue
-        if 'channels' not in meta:
-            raise ValueError(f'{path.name} 缺少上一版导出的通道元数据')
-        channels = sorted((int(c['channel']), c['lut_name'].strip().lower()) for c in meta['channels'])
-        blue = [c for c, color in channels if color == 'blue']
-        if len(blue) != 1 or len(channels) < 2 or len({c for c, _ in channels}) != len(channels):
-            raise ValueError(f'{path.name} 需要唯一 blue 通道及至少一个蛋白通道')
-        protein_count = len(channels) - 1
-        if protein_count > 5:
-            raise ValueError(f'{path.name} 有 {protein_count} 个非 blue 通道，本脚本最多支持 5 个')
+        channels = channel_layout(meta, path.name)
+        blue = next(number for number, color in channels if color == 'blue')
+        adjustments, thresholds = image_parameters(
+            channels, channel_settings, dapi_adjust, channel_adjustments, channel_thresholds)
         # 颜色是显示信息。只有线性单色色表可用最大 RGB 分量表达强度。
         # Fire、Spectrum、反转 LUT 等需要原始灰度图，不能把颜色变化当荧光变化。
         for c in meta['channels']:
@@ -321,12 +318,11 @@ for folder in (folders[:1] if foci_mode == 'test' else folders):
                     or lut[-1].max() != 255):
                 raise ValueError(f"{path.name} channel{c['channel']} 的 LUT 不能用于本脚本的线性强度测量；"
                                  '请使用非反转线性单色 LUT 重新导出或提供原始灰度数据')
-        for limits in channel_thresholds[:protein_count]:
+        for limits in thresholds.values():
             if (not isinstance(limits, (tuple, list)) or len(limits) != 2
                     or not np.isfinite(limits).all() or not 0 <= limits[0] <= limits[1] <= 255):
                 raise ValueError('蛋白阈值要求 (low, high)，0 <= low <= high <= 255')
-        # 只验证本图会使用的前 n 组，未使用的参数不参与计算。
-        for a in [dapi_adjust, *channel_adjustments[:protein_count]]:
+        for a in adjustments.values():
             if set(a) != {'window', 'contrast', 'brightness', 'gamma'}:
                 raise ValueError('adjust 必须包含 window、contrast、brightness、gamma 四个参数')
             if not np.isfinite([a['contrast'], a['brightness'], a['gamma']]).all() or min(a['contrast'], a['gamma']) <= 0:
@@ -353,14 +349,14 @@ for folder in (folders[:1] if foci_mode == 'test' else folders):
                         or info.get('series') != meta.get('series')):
                     raise ValueError(f'{channel_path.name} 页数或通道编号不匹配')
             files[channel] = channel_path
-        jobs[folder].append((path, pages, channels, blue[0], files))
+        jobs[folder].append((path, pages, channels, blue, files, adjustments, thresholds))
         if foci_mode == 'test':
             break
 if not jobs:
     raise FileNotFoundError('没有找到可分析的合并 TIFF')
 
-def review_segmentation(dapi_rgb):
-    nuclei = segment_dapi(dapi_rgb, dapi_adjust, dapi_threshold,
+def review_segmentation(dapi_rgb, adjust):
+    nuclei = segment_dapi(dapi_rgb, adjust, dapi_threshold,
                           nucleus_seed_distance, nucleus_area_px[0],
                           dapi_smooth_size, dapi_fill_holes,
                           nucleus_split_solidity)
@@ -385,13 +381,13 @@ for folder_number, (folder, images) in enumerate(jobs.items(), 1):
     folder_errors = []
     folder_completed = 0
     print(f'\n[{folder_number}/{len(jobs)}] 文件夹 {folder.name}：共 {len(images)} 张 merge 图', flush=True)
-    for image_number, (path, pages, channels, dapi, files) in enumerate(images, 1):
+    for image_number, (path, pages, channels, dapi, files, adjustments, thresholds) in enumerate(images, 1):
         started = time.perf_counter()
         proteins = [(c, color) for c, color in channels if c != dapi]
         image_rows = defaultdict(list)
         print(f'  [{image_number}/{len(images)}] 开始 {path.name}（{pages} 页，{len(proteins)} 个蛋白通道）', flush=True)
-        for order, (channel, color) in enumerate(proteins, 1):
-            print(f'      源 channel{channel} ({color}) → channel{order}_adjust', flush=True)
+        for channel, color in proteins:
+            print(f'      通道 {channel} ({color})：应用此通道的调整参数', flush=True)
         try:
             # 临时目录只服务当前图片；当前图片成功即发布，不等待同一文件夹的其他图片。
             with TemporaryDirectory(prefix='.level_', dir=result_folder) as temp:
@@ -412,14 +408,14 @@ for folder_number, (folder, images) in enumerate(jobs.items(), 1):
                         print(f'      页 {page + 1}/{pages}：DAPI 分割与 ROI 筛选…', flush=True)
                         dapi_rgb = readers[dapi].pages[page].asarray()
                         if _review is None:
-                            nuclei = review_segmentation(dapi_rgb)
+                            nuclei = review_segmentation(dapi_rgb, adjustments[dapi])
                         else:
                             nuclei = _review.nuclei(path, page, files[dapi], [path, *files.values()],
-                                                    lambda: review_segmentation(dapi_rgb))
+                                                    lambda: review_segmentation(dapi_rgb, adjustments[dapi]))
                         dapi_writer.write(np.where(nuclei > 0, 255, 0).astype(np.uint8),
                             photometric='minisblack', metadata=None,
                             description=json.dumps({'source_merge': path.name, 'page': page + 1,
-                                'channel': dapi, 'stage': 'watershed_after_roi_filter',
+                                'channel': dapi, 'adjust': adjustments[dapi], 'stage': 'watershed_after_roi_filter',
                                 'foreground': 255, 'background': 0,
                                 'algorithm_version': FOCI_ALGORITHM_VERSION,
                                 'nucleus_split_solidity': nucleus_split_solidity,
@@ -435,16 +431,16 @@ for folder_number, (folder, images) in enumerate(jobs.items(), 1):
                             rgb = readers[channel].pages[page].asarray()
                             if rgb.shape != dapi_rgb.shape:
                                 raise ValueError(f'{path.name} 的通道尺寸不匹配')
-                            adjust = channel_adjustments[order]
+                            adjust = adjustments[channel]
                             image = adjusted_intensity(rgb, adjust)
-                            low, high = channel_thresholds[order]
+                            low, high = thresholds[channel]
                             # setThreshold 不把灰度值变为 255；这里只筛选像素，保留其调整后灰度。
                             selected = (image >= low) & (image <= high)
                             measured = np.where(selected, image, 0.0)
                             adjust_writers[channel].write(np.rint(measured).astype(np.uint8),
                                 photometric='minisblack', metadata=None,
                                 description=json.dumps({'source_merge': path.name, 'page': page + 1,
-                                    'channel': channel, 'adjust_parameter': f'channel{order + 1}_adjust',
+                                    'channel': channel, 'adjust_parameter': f'channel{channel}_adjust',
                                     'adjust': adjust, 'threshold_inclusive': [low, high],
                                     'stage': '8bit_preview_of_float_measurement'}, ensure_ascii=True))
                             # 每个 label 只做一次数组累加；空 ROI/没有过阈像素的核记为 0。
@@ -453,7 +449,7 @@ for folder_number, (folder, images) in enumerate(jobs.items(), 1):
                             counts = {n: float(sums[n]) for n in identifiers}
                             image_rows[channel, color].extend(
                                 [path.stem, identifiers[n], repr(value)] for n, value in counts.items())
-                            writers[channel].write(annotate(rgb, nuclei, counts, identifiers),
+                            writers[channel].write(annotate(colorize_adjusted(rgb, image, color), nuclei, counts, identifiers),
                                 photometric='rgb', metadata=None,
                                 description=json.dumps({'source_merge': path.name, 'page': page + 1,
                                                         'channel': channel, 'color': color,

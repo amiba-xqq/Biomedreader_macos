@@ -1,4 +1,4 @@
-# 刊禾 · Biomed Reader 2.3.0
+# 刊禾 · Biomed Reader 2.3.1
 
 面向生物医学研究者的文献检索、收藏管理、离线阅读、引用与 AI 辅助分析桌面软件。
 
@@ -8,13 +8,20 @@
 
 | 系统 | 安装包 |
 | --- | --- |
-| Windows 10/11 x64 | [安装版 EXE](https://github.com/amiba-xqq/Biomedreader/releases/download/v2.3.0/BiomedReader_Setup_2.3.0_x64.exe) · [完整目录 ZIP](https://github.com/amiba-xqq/Biomedreader/releases/download/v2.3.0/BiomedReader_2.3.0_Portable_x64.zip) |
-| macOS 12+，Apple Silicon | [DMG](https://github.com/amiba-xqq/Biomedreader_macos/releases/download/v2.3.0/BiomedReader_2.3.0_macOS12_AppleSilicon.dmg) |
-| macOS 12+，Intel | [DMG](https://github.com/amiba-xqq/Biomedreader_macos/releases/download/v2.3.0/BiomedReader_2.3.0_macOS12_Intel.dmg) |
+| Windows 10/11 x64 | [安装版 EXE](https://github.com/amiba-xqq/Biomedreader/releases/download/v2.3.1/BiomedReader_Setup_2.3.1_x64.exe) · [完整目录 ZIP](https://github.com/amiba-xqq/Biomedreader/releases/download/v2.3.1/BiomedReader_2.3.1_Portable_x64.zip) |
+| macOS 12+，Apple Silicon | [DMG](https://github.com/amiba-xqq/Biomedreader_macos/releases/download/v2.3.1/BiomedReader_2.3.1_macOS12_AppleSilicon.dmg) |
+| macOS 12+，Intel | [DMG](https://github.com/amiba-xqq/Biomedreader_macos/releases/download/v2.3.1/BiomedReader_2.3.1_macOS12_Intel.dmg) |
 
-[Windows Release](https://github.com/amiba-xqq/Biomedreader/releases/tag/v2.3.0) · [macOS Release](https://github.com/amiba-xqq/Biomedreader_macos/releases/tag/v2.3.0) · [使用教程](https://amiba-xqq.github.io/Biomedreader/)
+[Windows Release](https://github.com/amiba-xqq/Biomedreader/releases/tag/v2.3.1) · [macOS Release](https://github.com/amiba-xqq/Biomedreader_macos/releases/tag/v2.3.1) · [使用教程](https://amiba-xqq.github.io/Biomedreader/)
 
 Release 同时提供 SHA256 校验文件。升级前请退出 Biomed Reader 和 Word，并备份本地资料库。
+
+## 2.3.1 更新
+
+- DDRimage 按输入 TIFF 的实际通道编号和颜色显示设置，DAPI 默认拉伸范围为 0–255。Foci 将通道调整应用于统计和标注图，并更正 DNA Fiber 红、绿阈值提示。
+- 预印本结果固定每页 50 篇，遇到缺页时按日期区间补查。内置浏览器窗口弹出 15 秒后自动读取。
+- 「清理无用缓存」同时清理内置浏览器的网页和渲染缓存，保留网站登录状态。
+- Windows 卸载会清理程序文件和安装目录。「否」保留资料库，「是」需再次确认后清理资料库。
 
 ## 2.3.0 更新
 

@@ -4,15 +4,17 @@ import json
 import math
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from uuid import uuid4
 from functools import partial
 import codecs
 from shiboken6 import isValid
 
 from matplotlib import colormaps as MPL_COLORMAPS
-from PySide6.QtCore import QProcess, QSignalBlocker, QSize, Qt, QUrl, QSettings, QTimer
+from PySide6.QtCore import QProcess, QSignalBlocker, QSize, Qt, QUrl, QSettings, QTimer, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from card_board import CardBoard
+from ddrimage_channels import scan_layout
 from ddrimage_oir_ui import OirGroupField
 from ddrimage_plot_ui import PlotComparisonField, PlotGroupField
 from ddrimage_review_data import REVIEW_INDEX, REVIEW_WORKFLOWS
@@ -36,6 +39,9 @@ PRISM_COLORS = ["#1F77B4", "#FF7F0E", "#2CA02C", "#D62728", "#9467BD",
                 "#E64B35", "#4DBBD5", "#00A087", "#3C5488", "#F39B7F", "#91D1C2"]
 HEX_COLOR = re.compile(r"#[0-9A-Fa-f]{6}")
 _COLORBAR_ICONS = None
+CHANNEL_PROBES = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ddrimage-channels")
+CHANNEL_COLORS = dict(blue="DAPI", red="红色", green="绿色", cyan="青色", magenta="品红",
+                      yellow="黄色", gray="灰色", grey="灰色", orange="橙色", white="白色")
 
 
 def field(key, label, default, kind="text", help_text="", targets=(), choices=(), group="参数"):
@@ -134,20 +140,13 @@ PAGES = [
     ),
     dict(
         id="foci", title="细胞核内 Foci", icon="02", warning=True,
-        description="读取 LIF 导出的 TIFF，统计每个细胞核内的蛋白 foci，并生成分组散点图与统计结果。",
+        description="读取 Leica／Olympus 导出的 TIFF，统计每个细胞核内的蛋白 foci，并生成分组散点图与统计结果。",
         fields=[
             field("input_dir", "TIFF 母文件夹", "", "folder", "选择导出工具生成的 *_tif 文件夹，内含各原图文件对应的子文件夹。", [("nucleus_foci.py", "input_dir"), ("foci_plot.py", "input_dir")], group="输入"),
             field("run_step", "本次运行步骤", "analysis", "choice", "二选一：图像统计生成 CSV/标注图；统计作图只读取已有 CSV，不重新分析图片。", choices=[("analysis", "仅运行图像统计"), ("plot", "仅生成统计图")], group="步骤"),
             field("foci_mode", "处理范围", "test", "choice", "可选范围：test 或 all；test 只处理首个子文件夹的首张合并图，all 处理全部。", [("nucleus_foci.py", "foci_mode")], [("test", "测试一张"), ("all", "全部处理")], "统计参数"),
             field("nucleus_area_px", "细胞核面积 (px²)", [1000, 20000], "pair_int", "整数范围：1 ≤ 下限 ≤ 上限；仅保留面积处于闭区间内的细胞核。", [("nucleus_foci.py", "nucleus_area_px")], group="统计参数"),
             field("foci_area_px", "Foci 面积 (px²)", [2, 25], "pair_int", "整数范围：1 ≤ 下限 ≤ 上限；仅统计面积处于闭区间内的 foci。", [("nucleus_foci.py", "foci_area_px")], group="统计参数"),
-            field("dapi_adjust_windows", "DAPI 拉伸窗口", "full", "window", "可填 full、none，或整数 low,high；数值范围：0 ≤ low < high ≤ 255。", [("nucleus_foci.py", "dapi_adjust_windows")], group="DAPI 调整"),
-            field("dapi_adjust_contrast", "DAPI 对比度", 1.0, "float", "数值范围：> 0 的有限数；1 保持不变，常用建议 0.1–10。", [("nucleus_foci.py", "dapi_adjust_contrast")], group="DAPI 调整"),
-            field("dapi_adjust_brightness", "DAPI 亮度", 0.0, "float", "数值范围：任意有限数；0 保持不变，8-bit 图像常用建议 −255–255。", [("nucleus_foci.py", "dapi_adjust_brightness")], group="DAPI 调整"),
-            *sum(([field(f"channel{i}_adjust_window", f"通道 {i} 窗口", [0, 255], "pair_int", "整数范围：0 ≤ 下限 < 上限 ≤ 255。", [("nucleus_foci.py", f"channel{i}_adjust_window")], group="蛋白通道调整"),
-                   field(f"channel{i}_adjust_contrast", f"通道 {i} 对比度", 10.0, "float", "数值范围：> 0 的有限数；1 保持不变，常用建议 0.1–10。", [("nucleus_foci.py", f"channel{i}_adjust_contrast")], group="蛋白通道调整"),
-                   field(f"channel{i}_adjust_brightness", f"通道 {i} 亮度", 0.0, "float", "数值范围：任意有限数；0 保持不变，8-bit 图像常用建议 −255–255。", [("nucleus_foci.py", f"channel{i}_adjust_brightness")], group="蛋白通道调整")]
-                  for i in range(1, 6)), []),
             field("plot_order", "作图分组与顺序", {}, "plot_groups", "默认按汇总 CSV 的列顺序绘制全部组。可拖动卡片排序或排除。", targets=[("foci_plot.py", "plot_order")], group="作图参数"),
             field("group_colors", "配色", "nature", kind="colors", help_text="三种方式：直接填写 nature、Matplotlib 渐变色或 N 个十六进制颜色；从带色带的预设列表单击选择；或用颜色板按第 1、2…组依次添加颜色。", targets=[("foci_plot.py", "group_colors")], group="作图参数"),
             field("wilcox_pairs", "Wilcoxon 比较", "all", "plot_pairs", "可选择全部组两两比较、不进行统计检验，或按组名手动选择。", targets=[("foci_plot.py", "wilcox_pairs")], group="作图参数"),
@@ -161,10 +160,6 @@ PAGES = [
             field("run_step", "本次运行步骤", "analysis", "choice", "二选一：图像统计生成 CSV/标注图；统计作图只读取已有 CSV，不重新分析图片。", choices=[("analysis", "仅运行图像统计"), ("plot", "仅生成统计图")], group="步骤"),
             field("foci_mode", "处理范围", "all", "choice", "可选范围：test 或 all；test 只处理首个子文件夹的首张合并图，all 处理全部。", [("nuclear_intensity.py", "foci_mode")], [("test", "测试一张"), ("all", "全部处理")], "统计参数"),
             field("nucleus_area_px", "细胞核面积 (px²)", [500, 20000], "pair_int", "整数范围：1 ≤ 下限 ≤ 上限；仅保留面积处于闭区间内的细胞核。", [("nuclear_intensity.py", "nucleus_area_px")], group="统计参数"),
-            field("dapi_adjust_windows", "DAPI 拉伸窗口", "full", "window", "可填 full、none，或整数 low,high；数值范围：0 ≤ low < high ≤ 255。", [("nuclear_intensity.py", "dapi_adjust_windows")], group="DAPI 调整"),
-            field("dapi_adjust_contrast", "DAPI 对比度", 1.0, "float", "数值范围：> 0 的有限数；1 保持不变，常用建议 0.1–10。", [("nuclear_intensity.py", "dapi_adjust_contrast")], group="DAPI 调整"),
-            field("dapi_adjust_brightness", "DAPI 亮度", 0.0, "float", "数值范围：任意有限数；0 保持不变，8-bit 图像常用建议 −255–255。", [("nuclear_intensity.py", "dapi_adjust_brightness")], group="DAPI 调整"),
-            *[field(f"channel{i}_threshold", f"通道 {i} 阈值", default, "pair_int", "整数范围：0 ≤ 下限 ≤ 上限 ≤ 255；仅累计此闭区间内的调整后灰度。", [("nuclear_intensity.py", f"channel{i}_threshold")], group="蛋白通道阈值") for i, default in enumerate(([125, 255], [60, 255], [0, 255], [0, 255], [0, 255]), 1)],
             field("plot_order", "作图分组与顺序", {}, "plot_groups", "默认按汇总 CSV 的列顺序绘制全部组。可拖动卡片排序或排除。", targets=[("intensity_plot.py", "plot_order")], group="作图参数"),
             field("group_colors", "配色", "nature", kind="colors", help_text="三种方式：直接填写 nature、Matplotlib 渐变色或 N 个十六进制颜色；从带色带的预设列表单击选择；或用颜色板按第 1、2…组依次添加颜色。", targets=[("intensity_plot.py", "group_colors")], group="作图参数"),
             field("wilcox_pairs", "Wilcoxon 比较", "all", "plot_pairs", "可选择全部组两两比较、不进行统计检验，或按组名手动选择。", targets=[("intensity_plot.py", "wilcox_pairs")], group="作图参数"),
@@ -179,10 +174,10 @@ PAGES = [
             field("fiber_mode", "处理范围", "test", "choice", "可选范围：test 或 all；test 只处理首个子文件夹的首张图，all 处理全部。", [("DNA_fiber.py", "fiber_mode")], [("test", "测试一张"), ("all", "全部处理")], "统计参数"),
             field("green_contrast", "绿色对比度", 1.0, "float", "数值范围：≥ 0 的有限数；1 保持不变，常用建议 0–10。", [("DNA_fiber.py", "green_contrast")], group="统计参数"),
             field("green_brightness", "绿色亮度", 50.0, "float", "数值范围：任意有限数；8-bit 图像常用建议 −255–255。", [("DNA_fiber.py", "green_brightness")], group="统计参数"),
-            field("green_threshold", "绿色阈值", 80.0, "float", "数值范围：0–255（含端点）；数值越大，保留的绿色信号越强。", [("DNA_fiber.py", "green_threshold")], group="统计参数"),
+            field("green_threshold", "绿色阈值", 80.0, "float", "范围 0–255。数值越小，保留的绿色信号越明显，因为更多较弱的绿色像素也会通过阈值。", [("DNA_fiber.py", "green_threshold")], group="统计参数"),
             field("red_contrast", "红色对比度", 1.0, "float", "数值范围：≥ 0 的有限数；1 保持不变，常用建议 0–10。", [("DNA_fiber.py", "red_contrast")], group="统计参数"),
             field("red_brightness", "红色亮度", 20.0, "float", "数值范围：任意有限数；8-bit 图像常用建议 −255–255。", [("DNA_fiber.py", "red_brightness")], group="统计参数"),
-            field("red_threshold", "红色阈值", 80.0, "float", "数值范围：0–255（含端点）；数值越大，保留的红色信号越强。", [("DNA_fiber.py", "red_threshold")], group="统计参数"),
+            field("red_threshold", "红色阈值", 80.0, "float", "范围 0–255。数值越小，保留的红色信号越明显，因为更多较弱的红色像素也会通过阈值。", [("DNA_fiber.py", "red_threshold")], group="统计参数"),
             field("analysis_mode", "作图内容", 3, "choice", "可选值：1 仅复制叉速度、2 仅长度比、3 两者都生成。", [("fiber_plot.py", "analysis_mode")], [(1, "复制叉速度"), (2, "长度比"), (3, "两者")], "作图参数"),
             field("IF_order", "标记顺序", "red_green", "choice", "可选 red_green 或 green_red；必须与两次核苷类似物的实际掺入先后顺序一致。", [("fiber_plot.py", "IF_order")], [("red_green", "红 → 绿"), ("green_red", "绿 → 红")], "作图参数"),
             field("scale", "像素/μm", 1.0, "float", "数值范围：> 0 的有限数；填写显微图像标定的每微米像素数。", [("fiber_plot.py", "scale")], group="作图参数"),
@@ -217,12 +212,20 @@ DDRIMAGE_CARD_PALETTES = {
 
 
 class PageWidget(QWidget):
+    channel_state_changed = Signal()
+
     def __init__(self, spec, saved):
         super().__init__()
         self.spec = spec
         self.widgets = {}
         self.groups = {}
         self.mode = "analysis"
+        self.needs_channels = spec["id"] in {"foci", "intensity"}
+        self.channel_rows = {}
+        self.channel_values = saved.get("channels_by_position", {})
+        if not isinstance(self.channel_values, dict):
+            self.channel_values = {}
+        self.legacy_channel_values = saved if "channels_by_position" not in saved else {}
         self.paths = {"analysis": saved.get("input_dir", ""), "plot": saved.get("plot_input_dir", "")}
         if saved.get("run_step") == "plot" and "plot_input_dir" not in saved:
             self.paths = {"analysis": "", "plot": saved.get("input_dir", "")}
@@ -283,6 +286,24 @@ class PageWidget(QWidget):
             if item["kind"] == "folder":
                 self.input_label = label
                 self.source_label = item["label"]
+        if self.needs_channels:
+            self.channel_hint = QLabel("选择 TIFF 母文件夹后读取通道设置。")
+            self.channel_hint.setWordWrap(True)
+            body_layout.addWidget(self.channel_hint)
+            self.channel_panel = QWidget()
+            self.channel_list = QVBoxLayout(self.channel_panel)
+            self.channel_list.setContentsMargins(0, 0, 0, 0)
+            body_layout.addWidget(self.channel_panel)
+            self.probe = None
+            self.probe_cancelled = Event()
+            self.channel_timer = QTimer(self)
+            self.channel_timer.setSingleShot(True)
+            self.channel_timer.timeout.connect(self.probe_channels)
+            self.probe_timer = QTimer(self)
+            self.probe_timer.setInterval(125)
+            self.probe_timer.timeout.connect(self.finish_channel_probe)
+            self.widgets["input_dir"].value_widget.textChanged.connect(self.refresh_channels)
+            self.widgets["foci_mode"].currentIndexChanged.connect(self.refresh_channels)
         body_layout.addStretch()
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
@@ -332,6 +353,138 @@ class PageWidget(QWidget):
         self.input_label.setText(label)
         self.widgets["input_dir"].value_widget.setAccessibleName(label)
         self.update_plot_groups()
+        if self.needs_channels:
+            self.refresh_channels()
+
+    def refresh_channels(self):
+        self.remember_channels()
+        for _, fields in self.channel_rows.values():
+            for item in fields:
+                self.widgets.pop(item["key"])
+        self.channel_rows.clear()
+        while self.channel_list.count():
+            widget = self.channel_list.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        self.channel_timer.stop()
+        self.probe_timer.stop()
+        self.probe_cancelled.set()
+        self.probe = None
+        analysis = self.mode == "analysis"
+        self.channel_hint.setVisible(analysis)
+        self.channel_panel.hide()
+        if analysis:
+            if self.widgets["input_dir"].value_widget.text().strip():
+                self.channel_hint.setText("正在读取 TIFF 通道布局…")
+                self.channel_timer.start(300)
+            else:
+                self.channel_hint.setText("选择 TIFF 母文件夹后读取通道设置。")
+        self.channel_state_changed.emit()
+
+    def probe_channels(self):
+        WorkflowDialog.enable_image_dependencies()
+        path = self.widgets["input_dir"].value_widget.text().strip()
+        test = self.widgets["foci_mode"].currentData() == "test"
+        self.probe_cancelled = Event()
+        self.probe = CHANNEL_PROBES.submit(scan_layout, path, test, self.probe_cancelled)
+        self.probe_timer.start()
+
+    def finish_channel_probe(self):
+        if self.probe is None or not self.probe.done():
+            return
+        self.probe_timer.stop()
+        try:
+            layout = self.probe.result()
+        except (ValueError, OSError, IndexError, ImportError) as error:
+            self.channel_hint.setText(str(error))
+            return
+        if layout is None:
+            return
+        for number, color in layout:
+            self.add_channel(number, color, layout)
+        self.legacy_channel_values = {}
+        self.channel_hint.setText(f"通道调整 · 已识别 {len(layout)} 个通道")
+        self.channel_panel.show()
+        self.channel_state_changed.emit()
+
+    def add_channel(self, number, color, layout):
+        dapi = color == "blue"
+        name = f"通道 {number} · {CHANNEL_COLORS.get(color, color)}"
+        rank = [position for position, lut in layout if lut != "blue"]
+        legacy = "dapi" if dapi else f"channel{rank.index(number) + 1}"
+        previous = self.channel_values.get(f"{number}:{color}", {})
+        if not isinstance(previous, dict):
+            previous = {}
+        legacy_window = self.legacy_channel_values.get(legacy + ("_adjust_windows" if dapi else "_adjust_window"))
+        if isinstance(legacy_window, str):
+            legacy_window = legacy_window.split(",") if "," in legacy_window else None
+        fields = [
+            field("adjust_window", "拉伸窗口", legacy_window or [0, 255], "pair_int",
+                  "0 ≤ 下限 < 上限 ≤ 255。默认 0–255。"),
+            field("adjust_contrast", "对比度", self.legacy_channel_values.get(
+                legacy + "_adjust_contrast", 10.0 if self.spec["id"] == "foci" and not dapi else 1.0),
+                "float", "正数。1 保持不变。"),
+            field("adjust_brightness", "亮度", self.legacy_channel_values.get(
+                legacy + "_adjust_brightness", 0.0), "float", "0 保持不变。"),
+        ]
+        if self.spec["id"] == "intensity" and not dapi:
+            default = ([125, 255], [60, 255])[rank.index(number)] if rank.index(number) < 2 else [0, 255]
+            fields.append(field("threshold", "强度阈值",
+                                self.legacy_channel_values.get(legacy + "_threshold", default),
+                                "pair_int", "只累加闭区间内的调整后灰度。"))
+        card = QFrame()
+        card.setObjectName("Card")
+        card.setMaximumWidth(730)
+        form = QFormLayout(card)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        heading = QLabel(name)
+        heading.setStyleSheet("font-weight:700; background:transparent;")
+        form.addRow(heading)
+        for item in fields:
+            key = item["key"] = f"channel{number}_{item['key']}"
+            suffix = key.split("_", 1)[1]
+            widget = self._create_widget(item, previous.get(suffix, item["default"]))
+            widget.setAccessibleName(f"{name} {item['label']}")
+            for bound, edit in zip(("下限", "上限"), getattr(widget, "value_widgets", ())):
+                edit.setAccessibleName(f"{name} {item['label']} {bound}")
+            self.widgets[key] = widget
+            label = QLabel(item["label"])
+            label.setToolTip(item["help"])
+            label.setBuddy(getattr(widget, "value_widgets", (widget,))[0])
+            form.addRow(label, widget)
+        self.channel_rows[number] = (color, fields)
+        self.channel_list.addWidget(card)
+
+    def remember_channels(self):
+        for number, (color, fields) in self.channel_rows.items():
+            self.channel_values[f"{number}:{color}"] = {
+                item["key"].split("_", 1)[1]: self.raw_value(item) for item in fields}
+
+    def channel_parameters(self):
+        if not self.channel_rows:
+            raise ValueError("请先选择 TIFF 母文件夹并等待通道识别。")
+        parameters = {}
+        for number, (color, fields) in self.channel_rows.items():
+            setting = {"color": color, "adjust": {}}
+            for item in fields:
+                key = item["key"].split("_", 1)[1]
+                try:
+                    raw = self.raw_value(item)
+                    value = [int(bound) for bound in raw] if item["kind"] == "pair_int" else float(raw)
+                    if item["kind"] == "pair_int":
+                        self._validate_range(item, {"__tuple__": value})
+                    elif not math.isfinite(value):
+                        raise ValueError("必须是有限数值")
+                    else:
+                        self._validate_range(item, value)
+                except ValueError as error:
+                    raise ValueError(f"通道 {number} {item['label']}：{error}") from error
+                if key == "threshold":
+                    setting[key] = value
+                else:
+                    setting["adjust"][key.removeprefix("adjust_")] = value
+            parameters[str(number)] = setting
+        return parameters
 
     def update_plot_groups(self):
         if self.mode == "plot" and "plot_order" in self.widgets:
@@ -609,6 +762,13 @@ class PageWidget(QWidget):
 
     def serializable_values(self):
         saved = {item["key"]: self.raw_value(item) for item in self.spec["fields"] if item["key"] != "run_step"}
+        if self.needs_channels:
+            self.remember_channels()
+            if self.legacy_channel_values:
+                saved.update({key: value for key, value in self.legacy_channel_values.items()
+                              if key.startswith(("dapi_adjust_", "channel"))})
+            else:
+                saved["channels_by_position"] = self.channel_values
         saved["input_dir"] = self.paths["analysis"]
         saved["plot_input_dir"] = self.paths["plot"]
         return saved
@@ -692,6 +852,8 @@ class WorkflowDialog(QDialog):
         self.status = QLabel("准备就绪")
         self.run_button = QPushButton("开始运行")
         self.run_button.clicked.connect(self.start_run)
+        self.page.channel_state_changed.connect(self.update_run_button)
+        self.update_run_button()
         self.stop_button = QPushButton("停止")
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self.stop_run)
@@ -830,6 +992,8 @@ class WorkflowDialog(QDialog):
                 for owner, target in item["targets"]
                 if owner == script
             }
+            if self.page.needs_channels and self.page.mode == "analysis":
+                overrides["channel_settings"] = self.page.channel_parameters()
             input_key, workflow = WORKFLOWS[script]
             source = Path(overrides[input_key]["__path__"])
             test = overrides.get(REVIEW_WORKFLOWS.get(workflow, "mode")) == "test"
@@ -995,10 +1159,14 @@ class WorkflowDialog(QDialog):
         self.process.deleteLater()
         self.process = None
         self.page.setEnabled(True)
-        self.run_button.setEnabled(True)
+        self.update_run_button()
         self.stop_button.setEnabled(False)
         self.open_button.setEnabled(self.result is not None)
         self.update_review()
+
+    def update_run_button(self):
+        ready = not self.page.needs_channels or self.page.mode == "plot" or bool(self.page.channel_rows)
+        self.run_button.setEnabled(self.process is None and ready)
 
     def stop_run(self):
         if self.process is not None:
@@ -1027,6 +1195,8 @@ class WorkflowDialog(QDialog):
             if not worker.waitForFinished(2000):
                 return
         self.save_settings()
+        if self.page.needs_channels:
+            self.page.probe_cancelled.set()
         if self.session:
             self.session.cleanup()
             self.session = None

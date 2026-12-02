@@ -8,7 +8,8 @@ foci_mode = "test"  # "test"：第一个子文件夹的第一张合并图；"all
 nucleus_area_px = (1000, 20000)
 foci_area_px = (2, 25)
 # 调整顺序：window 拉伸 → contrast → brightness → gamma。
-dapi_adjust_windows = "full" # window="full"：当前页 min..max 拉伸到 0..255；None：不拉伸；也可填 (low, high)。
+dapi_adjust_windows = (0, 255)
+channel_settings = None
 dapi_adjust_contrast = 1.0
 dapi_adjust_brightness = 0.0
 
@@ -67,6 +68,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import tifffile
+from ddrimage_channels import channel_layout, colorize_adjusted, image_parameters
 from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage as ndi
 from skimage.filters import threshold_otsu
@@ -200,8 +202,7 @@ def segment_dapi(rgb, adjust, threshold, distance, min_area, smooth=1, fill_hole
                            seed_prominence=1.0, split_solidity=split_solidity)
 
 
-def segment(rgb, adjust, threshold, distance, min_area=1):
-    """蛋白通道快速二维分割；不执行 DAPI 的平滑和填孔。"""
+def adjusted_protein(rgb, adjust):
     if rgb.ndim != 3 or rgb.shape[-1] != 3 or rgb.dtype != np.uint8:
         raise ValueError('需要上一版导出的 8-bit RGB 通道 TIFF')
     image = rgb.max(axis=-1).astype(float)
@@ -210,7 +211,11 @@ def segment(rgb, adjust, threshold, distance, min_area=1):
         low, high = (image.min(), image.max()) if window == 'full' else window
         image = (image - low) * 255 / (high - low) if high > low else np.zeros_like(image)
     image = np.clip((image - 127.5) * adjust['contrast'] + 127.5 + adjust['brightness'], 0, 255)
-    image = np.rint(255 * (image / 255) ** (1 / adjust['gamma'])).astype(np.uint8)
+    return np.rint(255 * (image / 255) ** (1 / adjust['gamma'])).astype(np.uint8)
+
+
+def segment(image, threshold, distance, min_area=1):
+    """蛋白通道快速二维分割；不执行 DAPI 的平滑和填孔。"""
     if threshold == 'otsu' and image.min() == image.max():
         return np.zeros(image.shape, np.int32)
     mask = image > (threshold_otsu(image) if threshold == 'otsu' else threshold)
@@ -304,17 +309,11 @@ for folder in (folders[:1] if foci_mode == 'test' else folders):
             pages = len(tif.pages)
         if 'exported_channel' in meta:  # 跳过单通道图，仅以 merge 图建立分析任务。
             continue
-        if 'channels' not in meta:
-            raise ValueError(f'{path.name} 缺少上一版导出的通道元数据')
-        channels = [(int(c['channel']), c['lut_name'].strip().lower()) for c in meta['channels']]
-        blue = [c for c, color in channels if color == 'blue']
-        if len(blue) != 1 or len(channels) < 2 or len({c for c, _ in channels}) != len(channels):
-            raise ValueError(f'{path.name} 需要唯一 blue 通道及至少一个蛋白通道')
-        protein_count = len(channels) - 1
-        if protein_count > 5:
-            raise ValueError(f'{path.name} 有 {protein_count} 个非 blue 通道，本脚本最多支持 5 个')
-        # 只验证本图会使用的前 n 组，未使用的参数不参与计算。
-        for a in [dapi_adjust, *channel_adjustments[:protein_count]]:
+        channels = channel_layout(meta, path.name)
+        blue = next(number for number, color in channels if color == 'blue')
+        adjustments, thresholds = image_parameters(
+            channels, channel_settings, dapi_adjust, channel_adjustments)
+        for a in adjustments.values():
             if set(a) != {'window', 'contrast', 'brightness', 'gamma'}:
                 raise ValueError('adjust 必须包含 window、contrast、brightness、gamma 四个参数')
             if not np.isfinite([a['contrast'], a['brightness'], a['gamma']]).all() or min(a['contrast'], a['gamma']) <= 0:
@@ -336,14 +335,14 @@ for folder in (folders[:1] if foci_mode == 'test' else folders):
                 if len(tif.pages) != pages or info.get('exported_channel') != channel:
                     raise ValueError(f'{channel_path.name} 页数或通道编号不匹配')
             files[channel] = channel_path
-        jobs[folder].append((path, pages, channels, blue[0], files))
+        jobs[folder].append((path, pages, channels, blue, files, adjustments, thresholds))
         if foci_mode == 'test':
             break
 if not jobs:
     raise FileNotFoundError('没有找到可分析的合并 TIFF')
 
-def review_segmentation(dapi_rgb):
-    nuclei = segment_dapi(dapi_rgb, dapi_adjust, dapi_threshold,
+def review_segmentation(dapi_rgb, adjust):
+    nuclei = segment_dapi(dapi_rgb, adjust, dapi_threshold,
                           nucleus_seed_distance, nucleus_area_px[0],
                           dapi_smooth_size, dapi_fill_holes,
                           nucleus_split_solidity)
@@ -367,13 +366,13 @@ for folder_number, (folder, images) in enumerate(jobs.items(), 1):
     folder_errors = []
     folder_completed = 0
     print(f'\n[{folder_number}/{len(jobs)}] 文件夹 {folder.name}：共 {len(images)} 张 merge 图', flush=True)
-    for image_number, (path, pages, channels, dapi, files) in enumerate(images, 1):
+    for image_number, (path, pages, channels, dapi, files, adjustments, thresholds) in enumerate(images, 1):
         started = time.perf_counter()
         proteins = [(c, color) for c, color in channels if c != dapi]
         image_rows = defaultdict(list)
         print(f'  [{image_number}/{len(images)}] 开始 {path.name}（{pages} 页，{len(proteins)} 个蛋白通道）', flush=True)
-        for order, (channel, color) in enumerate(proteins, 1):
-            print(f'      源 channel{channel} ({color}) → channel{order}_adjust', flush=True)
+        for channel, color in proteins:
+            print(f'      通道 {channel} ({color})：应用此通道的调整参数', flush=True)
         try:
             # 临时目录只服务当前图片；当前图片成功即发布，不等待同一文件夹的其他图片。
             with TemporaryDirectory(prefix='.foci_', dir=result_folder) as temp:
@@ -394,15 +393,15 @@ for folder_number, (folder, images) in enumerate(jobs.items(), 1):
                         print(f'      页 {page + 1}/{pages}：DAPI 分割与 ROI 筛选…', flush=True)
                         dapi_rgb = readers[dapi].pages[page].asarray()
                         if _review is None:
-                            nuclei = review_segmentation(dapi_rgb)
+                            nuclei = review_segmentation(dapi_rgb, adjustments[dapi])
                         else:
                             nuclei = _review.nuclei(path, page, files[dapi], [path, *files.values()],
-                                                    lambda: review_segmentation(dapi_rgb))
+                                                    lambda: review_segmentation(dapi_rgb, adjustments[dapi]))
                         dapi_writer.write(np.where(nuclei > 0, 255, 0).astype(np.uint8),
                             photometric='minisblack', metadata=None,
                             description=json.dumps({'source_merge': path.name, 'page': page + 1,
-                                'channel': dapi, 'stage': 'watershed_after_roi_filter',
-                                'foreground': 0, 'background': 255,
+                                'channel': dapi, 'adjust': adjustments[dapi], 'stage': 'watershed_after_roi_filter',
+                                'foreground': 255, 'background': 0,
                                 'nucleus_split_solidity': nucleus_split_solidity,
                                 'nucleus_seed_distance': nucleus_seed_distance,
                                 'nucleus_area_px': list(nucleus_area_px)}))
@@ -416,15 +415,16 @@ for folder_number, (folder, images) in enumerate(jobs.items(), 1):
                             rgb = readers[channel].pages[page].asarray()
                             if rgb.shape != dapi_rgb.shape:
                                 raise ValueError(f'{path.name} 的通道尺寸不匹配')
-                            adjust = channel_adjustments[order]
-                            foci = segment(rgb, adjust, protein_threshold,
+                            adjust = adjustments[channel]
+                            image = adjusted_protein(rgb, adjust)
+                            foci = segment(image, protein_threshold,
                                            foci_seed_distance, foci_area_px[0])
                             binary_writers[channel].write(np.where(foci > 0, 255, 0).astype(np.uint8),
                                 photometric='minisblack', metadata=None,
                                 description=json.dumps({'source_merge': path.name, 'page': page + 1,
-                                    'channel': channel, 'adjust_parameter': f'channel{order + 1}_adjust',
+                                    'channel': channel, 'adjust_parameter': f'channel{channel}_adjust',
                                     'adjust': adjust, 'stage': 'protein_after_watershed',
-                                    'foreground': 0, 'background': 255}, ensure_ascii=True))
+                                    'foreground': 255, 'background': 0}, ensure_ascii=True))
                             counts = dict.fromkeys(identifiers, 0)
                             for region in regionprops(foci):
                                 if foci_area_px[0] <= region.area <= foci_area_px[1]:
@@ -434,10 +434,10 @@ for folder_number, (folder, images) in enumerate(jobs.items(), 1):
                                         counts[int(owners[0])] += 1
                             image_rows[channel, color].extend(
                                 [path.stem, identifiers[n], count] for n, count in counts.items())
-                            writers[channel].write(annotate(rgb, nuclei, counts, identifiers),
+                            writers[channel].write(annotate(colorize_adjusted(rgb, image, color), nuclei, counts, identifiers),
                                 photometric='rgb', metadata=None,
                                 description=json.dumps({'source_merge': path.name, 'page': page + 1,
-                                                        'channel': channel, 'color': color}))
+                                                        'channel': channel, 'color': color, 'adjust': adjust}))
                             print(f'          完成，用时 {time.perf_counter() - protein_started:.1f} 秒', flush=True)
                         print(f'      页 {page + 1}/{pages} 完成，用时 {time.perf_counter() - page_started:.1f} 秒', flush=True)
 

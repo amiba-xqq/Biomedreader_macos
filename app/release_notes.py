@@ -6,8 +6,11 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,QTextBrowser,QDialogButtonBox,QApplication
 from version import APP_VERSION
 
-BUILD_ID='2.3.0'
-SECTIONS=[('2.3.0 · 皮肤与功能图标',
+BUILD_ID=APP_VERSION
+SECTIONS=[('2.3.1 · DDRimage 通道调整',
+  '细胞核内 Foci 和核内相对荧光强度按输入 TIFF 的实际通道编号和颜色显示设置，DAPI 使用默认 0–255 的拉伸窗口。',
+  '选择 TIFF 母文件夹并识别通道后可开始图像统计。Foci 的通道拉伸、对比度和亮度会应用到统计和标注图。更正 DNA Fiber 红色和绿色阈值说明，降低阈值会纳入更多较弱的信号。'),
+ ('2.3.0 · 皮肤与功能图标',
   '新增皮肤卡片，可切换经典、江山青、深海蓝、香槟金或绛红。常用按钮添加图标，收藏文章操作按钮集中到一行。',
   '在「AI DIY皮肤包」选择文字模型与生图模型，可以拖入参考图片提取配色，并填写作图要求。生图支持个人 API 直连或 Codex 本机连接。预览确认后保存，可导入、导出或删除自定义 ZIP 皮肤包。'),
  ('2.2.3 · DDRimage',
